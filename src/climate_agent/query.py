@@ -165,11 +165,16 @@ def _connection() -> duckdb.DuckDBPyConnection:
             f"CREATE TABLE sensitivity_summary AS SELECT * FROM read_csv_auto('{summary}')"
         )
 
-    # Everything is an in-memory table, loaded once here, not a view over the
-    # file: a view re-reads and re-infers the file on every query, and the
-    # model asks several per turn. The CSVs stay CSV on disk because they are
-    # the pipeline's published, diffable format; the big tables are parquet.
-    # Tens of MB in RAM, well under a second at boot.
+    # The CSVs are small and become in-memory tables: a view over a CSV
+    # re-reads and re-infers the file on every query, and the model asks
+    # several per turn. They stay CSV on disk because they are the pipeline's
+    # published, diffable format.
+    #
+    # The parquet tables are views over their files. Parquet carries its schema
+    # and column statistics, so a query reads only the columns and row groups it
+    # needs, tens of milliseconds slower than from RAM. Loaded as tables, their
+    # 80 MB on disk became about 500 MB of resident memory for the life of the
+    # process, on a host that bills for memory by the minute.
     for name in (
         "utci_histogram",
         "hourly_profile",
@@ -179,7 +184,7 @@ def _connection() -> duckdb.DuckDBPyConnection:
     ):
         path = agent / f"{name}.parquet"
         if path.exists():
-            con.execute(f"CREATE TABLE {name} AS SELECT * FROM read_parquet('{path}')")
+            con.execute(f"CREATE VIEW {name} AS SELECT * FROM read_parquet('{path}')")
 
     m = manifest()
     profiles = m.get("comfort", {}).get("profiles") or {}
