@@ -42,6 +42,8 @@ PREFIX = f"climate:v{SCHEMA_VERSION}"
 SESSION_TTL = 7 * 24 * 3600
 
 TITLE_CHARS = 60
+# How long Redis keeps one of our connections open with nothing on it.
+IDLE_TIMEOUT_SECONDS = 60
 
 
 @dataclass
@@ -214,10 +216,34 @@ class RedisStore:
         self.url = url or os.environ.get(
             "REDIS_URL", "redis://:climate-agent-dev@localhost:6382/0"
         )
-        self._redis = redis.from_url(self.url, decode_responses=True)
+        from redis.asyncio.retry import Retry
+        from redis.backoff import NoBackoff
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        # One immediate retry on a dropped connection: Redis closes ours when
+        # they sit idle (see `ping`), and the first command afterwards finds a
+        # dead socket.
+        self._redis = redis.from_url(
+            self.url,
+            decode_responses=True,
+            retry=Retry(NoBackoff(), 1),
+            retry_on_error=[RedisConnectionError],
+        )
 
     async def ping(self) -> None:
+        """The boot check, and where Redis is told to drop idle connections.
+
+        A pooled connection exchanges TCP keepalives with Redis for as long as
+        it stays open. Railway counts those as traffic and never puts the app to
+        sleep. With a server-side idle timeout the connection is gone a minute
+        after the last command and the app goes quiet. A Redis that refuses
+        CONFIG still works; the app just never sleeps.
+        """
         await self._redis.ping()
+        try:
+            await self._redis.config_set("timeout", IDLE_TIMEOUT_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - a managed Redis may forbid CONFIG
+            log.warning("could not set the Redis idle timeout: %s", exc)
 
     def _history_key(self, session_id: str) -> str:
         return f"{PREFIX}:history:{session_id}"
